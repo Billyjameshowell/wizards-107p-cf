@@ -320,6 +320,7 @@ function SeasonView({ report }: { report: TrendsReport }) {
           check and draws the middle of later checks by days before tip.
         </p>
         <p>{report.modelNote}</p>
+        {report.learningNote ? <p>{report.learningNote}</p> : null}
         <p>
           Instant offers were last seen <Updated at={report.lastOfferAt} prefix="" />.
         </p>
@@ -354,7 +355,10 @@ function GameView({ report, game }: { report: TrendsReport; game: TrendsGame }) 
             </div>
           </div>
           {big.chance != null ? (
-            <p className="-mt-2 text-sm text-muted-foreground">{formatChance(big.chance)} chance it sells before tip</p>
+            <p className="-mt-2 text-sm text-muted-foreground">
+              {formatChance(big.chance)} chance it sells before tip
+              {game.askExpected != null ? `, about ${dollars(game.askExpected)} expected for the pair` : ""}
+            </p>
           ) : null}
           {game.sold || (game.daysOut != null && game.daysOut < 0) ? null : (
             <SitSellToggle
@@ -454,6 +458,7 @@ function GameView({ report, game }: { report: TrendsReport; game: TrendsGame }) 
       <HowThisWorks>
         {projection.sentence ? <p>{projection.sentence}</p> : null}
         {projection.early ? <p>The forecast is an early estimate until each game has more price history.</p> : null}
+        {report.learningNote ? <p>{report.learningNote}</p> : null}
         <p>{report.modelNote}</p>
         <p>Prices are per seat unless marked as the pair, and nothing is listed automatically.</p>
       </HowThisWorks>

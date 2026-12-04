@@ -97,6 +97,7 @@ export async function persistSuggestedAsks(
       pulls: inputs.pulls,
       listings: inputs.listings,
       instantOffers: inputs.instantOffers,
+      ownSales: inputs.ownSales,
     });
     await insertSuggested(env, recomputed);
     await markBackfill(env, now);
@@ -109,6 +110,7 @@ export async function persistSuggestedAsks(
     pulls: inputs.pulls,
     listings: inputs.listings,
     instantOffers: inputs.instantOffers,
+    ownSales: inputs.ownSales,
   });
   await insertSuggested(env, snapshot);
 }

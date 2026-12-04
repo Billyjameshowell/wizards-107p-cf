@@ -76,5 +76,8 @@ function withModelAsk(game: Game, model: ModelAsk | null): Game {
     model_neighbor_count: model?.neighborCount ?? null,
     cheapest_107: model?.cheapest107 ?? null,
     market_delta: model?.delta ?? null,
+    model_fair: model?.fair ?? null,
+    model_curve: model?.curve ?? null,
+    model_learned: model?.learned ?? null,
   };
 }

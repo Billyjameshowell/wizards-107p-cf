@@ -1,6 +1,7 @@
 import type { Game } from "../src/shared/book";
 import type { LoggedInstantOffer } from "../src/shared/instant-offer";
 import { SEASON_CUSHION_DEFAULT } from "../src/shared/price-model";
+import type { OwnSale } from "../src/shared/quote";
 import { compMedianOf, demandOf, etYmd } from "../src/shared/pricing";
 import type { ModelAsk } from "../src/shared/pricing";
 import {
@@ -151,16 +152,39 @@ export type MarketInputs = {
   pulls: TrendPull[];
   listings: TrendListing[];
   instantOffers: LoggedInstantOffer[];
+  ownSales: OwnSale[];
 };
+
+/** His recorded sales. A missing table is an empty list, so the ask stays put. */
+export async function loadOwnSales(env: Env): Promise<OwnSale[]> {
+  try {
+    const page = await env.DB.prepare(
+      `SELECT model_ask_at_sale AS ask, sold_price_per_seat AS price, sold_at AS soldAt
+       FROM sale_outcomes
+       WHERE model_ask_at_sale > 0 AND sold_price_per_seat > 0`,
+    ).all<{ ask: number; price: number; soldAt: string }>();
+    const sales: OwnSale[] = [];
+    for (const row of page.results ?? []) {
+      const soldAt = new Date(row.soldAt);
+      if (Number.isNaN(soldAt.getTime())) continue;
+      sales.push({ ask: row.ask, soldPrice: row.price, sold: true, soldOn: etYmd(soldAt) });
+    }
+    return sales;
+  } catch (error) {
+    console.error("own sales", error);
+    return [];
+  }
+}
 
 export async function loadMarketInputs(env: Env): Promise<MarketInputs> {
   const book = await loadLiveBook(env);
-  const [pulls, listings, instantOffers] = await Promise.all([
+  const [pulls, listings, instantOffers, ownSales] = await Promise.all([
     loadTrendPulls(env),
     loadTrendListings(env),
     loadInstantOffers(env),
+    loadOwnSales(env),
   ]);
-  return { games: book.games.map(toSeed), pulls, listings, instantOffers };
+  return { games: book.games.map(toSeed), pulls, listings, instantOffers, ownSales };
 }
 
 function cushionOf(env: Env): number {
@@ -176,10 +200,11 @@ export const TRENDS_CACHE_KEY = "trends:v1";
 async function buildTrends(env: Env, now: Date) {
   await ensureArchiveBackfill(env);
   const book = await loadLiveBook(env);
-  const [pulls, listings, instantOffers] = await Promise.all([
+  const [pulls, listings, instantOffers, ownSales] = await Promise.all([
     loadTrendPulls(env),
     loadTrendListings(env),
     loadInstantOffers(env),
+    loadOwnSales(env),
   ]);
   return buildTrendsReport({
     today: etYmd(now),
@@ -192,6 +217,7 @@ async function buildTrends(env: Env, now: Date) {
     breakEven: book.season_cost,
     cushion: cushionOf(env),
     instantOffers,
+    ownSales,
   });
 }
 

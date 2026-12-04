@@ -3,7 +3,9 @@ import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, SearchIcon, XIcon } from "
 import type { Book, FilterId, Game, ListingOverride, ListingStatusMap } from "@shared/book";
 import { pairDecision, priceKindFor } from "@shared/decision";
 import { formatChance, formatGameDate } from "@shared/format";
+import { saleCurveOf } from "@shared/price-model";
 import { daysUntil, etYmd, formatDaysOut, LIST_FLOOR, seatPriceForGame, type SeatPriceView } from "@shared/pricing";
+import { askOdds, oddsSentence } from "@shared/quote";
 import { latestOf } from "@shared/freshness";
 import { soldKeepTotalOf, startingTypeIn } from "@shared/book-pricing";
 import { SeatPrice } from "@/components/SeatPrice";
@@ -142,10 +144,19 @@ function GameCard({ game, status, view, todayEt, ...on }: Row & RowHandlers & { 
         neighborCount: game.model_neighbor_count,
       })
     : null;
-  const chanceLabel =
-    open && view.suggestion?.saleChance != null
+  const fair = game.model_fair ?? view.suggestion?.listedMedian ?? null;
+  const curve = saleCurveOf(game.model_curve) ?? undefined;
+  const odds =
+    open && view.typeIn != null && fair != null && days != null && days >= 0
+      ? askOdds({ ask: view.typeIn, fair, daysOut: days, curve })
+      : null;
+  const chanceLabel = odds
+    ? oddsSentence(view.typeIn ?? 0, odds.chance, odds.expected)
+    : open && view.suggestion?.saleChance != null
       ? `${formatChance(view.suggestion.saleChance)} chance it sells before tip`
       : null;
+  const previewOdds =
+    fair != null && days != null && days >= 0 ? (ask: number) => askOdds({ ask, fair, daysOut: days, curve }) : undefined;
   const similar = view.suggestion?.listedMedian;
   const tm = tmLine(game);
 
@@ -191,7 +202,13 @@ function GameCard({ game, status, view, todayEt, ...on }: Row & RowHandlers & { 
               </div>
             ) : null}
             {open ? (
-              <SeatPrice opponent={game.opponent} view={view} onTypeIn={on.onTypeIn} onClear={on.onClearPrice} />
+              <SeatPrice
+                opponent={game.opponent}
+                view={view}
+                onTypeIn={on.onTypeIn}
+                onClear={on.onClearPrice}
+                previewOdds={previewOdds}
+              />
             ) : null}
             <dl className="grid grid-cols-2 gap-3">
               <Fact label="Cheapest pair in 107" value={game.cheapest_107 != null ? wholeDollars(game.cheapest_107) : "—"} />
@@ -378,6 +395,7 @@ export function TicketBook({ book, repoStatus }: { book: Book; repoStatus: Listi
   }
 
   const progress = book.season_cost > 0 ? Math.min(100, (banked / book.season_cost) * 100) : 0;
+  const learned = games.find((game) => game.model_learned)?.model_learned ?? null;
 
   return (
     <PageShell
@@ -394,6 +412,7 @@ export function TicketBook({ book, repoStatus }: { book: Book; repoStatus: Listi
             {planLine(summary.sellCash, summary.vsSeason)}
           </p>
         ) : null}
+        {learned ? <p className="text-sm text-muted-foreground">{learned}</p> : null}
       </Card>
 
       <div className="mt-6 flex flex-col gap-2 sm:flex-row">
@@ -467,9 +486,12 @@ export function TicketBook({ book, repoStatus }: { book: Book; repoStatus: Listi
       <HowThisWorks>
         <p>
           The ask is the per-seat number to type into Account Manager, the same one Trends and the grid show. It follows
-          pairs in section 107, and sections 108, 118 and 119 only when 107 is thin. You keep 95% of it. Under Details,
-          the card says how that price sits against the cheapest pair in section 107, and what buyers would see on
-          Ticketmaster. The $75 floor is not added into the ask. A number you type stays put until you clear it.
+          pairs in section 107, restated as row P once enough row P listings are in, and sections 108, 118 and 119 only
+          when 107 is thin. Under the price, the card says the chance that number sells and what the pair should bring.
+          A price you type shows that same tradeoff before you save it. You keep 95% of it. Under Details, the card says
+          how that price sits against the cheapest pair in section 107, and what buyers would see on Ticketmaster. The
+          $75 floor is not added into the ask. A number you type stays put until you clear it. When similar pairs have
+          sold, the ask moves toward the price that brought in the most cash. Sales of these seats nudge it a little.
         </p>
         <p>
           Similar seats, under Details, are pairs in sections 107, 108, 118 and 119, rows J to T. Sit or Sell, Listed

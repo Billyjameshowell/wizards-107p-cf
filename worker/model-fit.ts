@@ -6,9 +6,9 @@ import {
   type TrendPull,
   type TrendsGameSeed,
 } from "../src/shared/trends";
-import { fitQuoteFactors, quoteHoldoutPercent, QUOTE_VERSION } from "../src/shared/quote";
+import { learnQuote, quoteHoldoutPercent, QUOTE_VERSION, type OwnSale } from "../src/shared/quote";
 import type { StoredModelFit } from "../src/shared/price-model";
-import { proxySales } from "../src/shared/trends";
+import { learningEvidence, proxySales } from "../src/shared/trends";
 import { ensureArchive } from "./archive-store";
 import { insertProbableSales } from "./likely-sales";
 import { loadMarketInputs, type MarketInputs } from "./trends";
@@ -75,6 +75,7 @@ export function fitFromArchive(input: {
   pulls: readonly TrendPull[];
   listings: readonly TrendListing[];
   instantOffers?: Parameters<typeof cleanedMarketRows>[0]["instantOffers"];
+  ownSales?: readonly OwnSale[];
   fittedAt: string;
   etDate: string;
   trigger: string;
@@ -86,7 +87,15 @@ export function fitFromArchive(input: {
     listings: input.listings,
     instantOffers: input.instantOffers,
   });
-  const factors = fitQuoteFactors(rows, input.today);
+  const evidence = learningEvidence(input.pulls, input.listings, input.today);
+  const factors = learnQuote({
+    rows,
+    today: input.today,
+    boards: evidence.boards,
+    outcomes: evidence.outcomes,
+    snaps: evidence.snaps,
+    ownSales: input.ownSales,
+  });
   return {
     version: QUOTE_VERSION,
     fittedAt: input.fittedAt,
