@@ -33,12 +33,24 @@ function book(games: Game[]): Book {
 describe("priceBook", () => {
   it("replaces a stale stored ask with the price model's ask", () => {
     const g = game({});
-    const asks = { "2026-10-21": { ask: 206, chance: 0.71, expected: 277.9 } };
+    const asks = {
+      "2026-10-21": {
+        ask: 206,
+        chance: 0.71,
+        expected: 277.9,
+        fair: 200,
+        curve: { intercept: -1.55, logRatio: -3, logDays: 0.9 },
+        learned: "Your sales cleared about 4% under the ask, so this number sits lower.",
+      },
+    };
     const out = priceBook(book([g]), "2026-10-10", asks);
     const priced = out.games[0]!;
     const view = seatPriceForGame(priced, null, "2026-10-10");
     expect(priced.model_ask).toBe(206);
     expect(priced.model_sale_chance).toBe(0.71);
+    expect(priced.model_fair).toBe(200);
+    expect(priced.model_curve?.logRatio).toBe(-3);
+    expect(priced.model_learned).toMatch(/sits lower/);
     expect(view.typeIn).toBe(206);
     expect(priced.advised_ask).toBe(view.keep);
     expect(priced.cash_both_after_fee).toBe(view.pair);

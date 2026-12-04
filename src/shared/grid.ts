@@ -8,6 +8,7 @@ import {
   type CompListing,
 } from "./book";
 import type { LoggedInstantOffer } from "./instant-offer";
+import type { OwnSale } from "./quote";
 import {
   bandQuote,
   buildTrendsReport,
@@ -224,6 +225,7 @@ type AskPlanInput = {
   pulls: readonly TrendPull[];
   listings: readonly TrendListing[];
   instantOffers?: readonly LoggedInstantOffer[];
+  ownSales?: readonly OwnSale[];
 };
 
 function positive(value: number | null | undefined): number | null {
@@ -293,6 +295,7 @@ function planOneDay(input: AskPlanInput, origin: SuggestedOrigin, onlyThatDay: b
     pulls,
     listings,
     instantOffers: offers,
+    ownSales: input.ownSales,
   });
   const rows: SuggestedAskDraft[] = [];
   for (const game of report.games) {
@@ -343,6 +346,7 @@ export function planRecomputedAsks(input: AskPlanInput & { today: string }): Sug
           pulls: input.pulls,
           listings: input.listings,
           instantOffers: input.instantOffers,
+          ownSales: input.ownSales,
         },
         "recomputed",
         true,

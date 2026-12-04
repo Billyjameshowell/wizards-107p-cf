@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { LIST_FLOOR } from "@shared/pricing";
 import {
+  askOdds,
   buyerAllIn,
   fitQuoteFactors,
+  learnQuote,
+  oddsSentence,
   quoteGame,
   tipBucket,
   type MarketQuote,
+  type OwnSale,
   type QuoteListing,
 } from "@shared/quote";
 import type { MarketRow } from "@shared/price-model";
@@ -159,6 +163,92 @@ describe("section quote", () => {
     expect(fit.tier.marquee).toBeGreaterThan(1.15);
     expect(fit.tier.soft).toBeLessThan(0.9);
     expect(fit.tier.marquee).toBeGreaterThan(fit.tier.soft);
+  });
+});
+
+describe("learned quote", () => {
+  function board(level: number, row: string): QuoteListing[] {
+    return [pair("107", "P", level), pair("107", row, Math.round(level * 1.25))];
+  }
+
+  it("leaves the percentile ask alone until sales and row P boards are thick", () => {
+    const listings = [40, 50, 60, 70, 80, 90, 100, 120].map((price, index) => pair("107", "JKLMNOPQ"[index] ?? "P", price));
+    const plain = quote({ listings, daysOut: 10, compDaysOut: 10 });
+    const learned = quote({
+      listings,
+      daysOut: 10,
+      compDaysOut: 10,
+      factors: learnQuote({ rows: [], today: "2026-11-01", boards: [listings], outcomes: [], ownSales: [] }),
+    });
+    expect(learned.seller).toBe(plain.seller);
+    expect(learned.learned).toBeNull();
+  });
+
+  it("restates a front-row board as row P when row J has listed higher", () => {
+    const boards = Array.from({ length: 10 }, (_, index) => board(80 + index, "J"));
+    const factors = learnQuote({ rows: [], today: "2026-11-01", boards });
+    expect(factors.rowPremium.J).toBeGreaterThan(1.08);
+    expect(factors.rowPremium.J).toBeLessThan(1.25);
+    expect(factors.rowPremium.P).toBe(1);
+    const listings = [pair("107", "J", 125), pair("107", "J", 125), pair("107", "J", 125), pair("107", "P", 100), pair("107", "P", 100)];
+    const plain = quote({ listings, daysOut: 10, compDaysOut: 10 });
+    const learned = quote({ listings, daysOut: 10, compDaysOut: 10, factors });
+    expect(learned.seller).toBeLessThan(plain.seller);
+    expect(learned.seller).toBeGreaterThan(90);
+    expect(learned.learned).toMatch(/row P/i);
+  });
+
+  it("nudges the ask toward prices these seats actually cleared, and caps the move", () => {
+    const sales: OwnSale[] = Array.from({ length: 16 }, () => ({ ask: 100, soldPrice: 70, sold: true, soldOn: "2026-10-01" }));
+    const factors = learnQuote({ rows: [], today: "2026-11-01", ownSales: sales });
+    expect(factors.clearing).toBeGreaterThanOrEqual(0.94);
+    expect(factors.clearing).toBeLessThan(1);
+    const listings = [80, 90, 100, 110].map((price, index) => pair("107", "MNOP"[index] ?? "P", price));
+    const plain = quote({ listings, daysOut: 10, compDaysOut: 10 });
+    const learned = quote({ listings, daysOut: 10, compDaysOut: 10, factors });
+    expect(learned.seller).toBeLessThan(plain.seller);
+    expect(learned.seller).toBeGreaterThanOrEqual(Math.round(plain.seller * 0.94) - 1);
+    const future = learnQuote({
+      rows: [],
+      today: "2026-09-01",
+      ownSales: sales.map((sale) => ({ ...sale, soldOn: "2026-10-01" })),
+    });
+    expect(future.clearing).toBe(1);
+  });
+
+  it("drops a flooded ask when only cheap pairs sold, and raises it when almost every pair sold", () => {
+    const listings = [40, 50, 60, 70, 80, 90, 110, 130].map((price, index) => pair("107", "JKLMNOPQ"[index] ?? "P", price));
+    const plain = quote({ listings, daysOut: 8, compDaysOut: 8 });
+    const cheap = Array.from({ length: 2000 }, (_, index) => ({
+      sold: 0.55 + (index % 12) * 0.08 < 0.75,
+      ratio: 0.55 + (index % 12) * 0.08,
+      daysOut: 5 + (index % 8),
+    }));
+    const rich = Array.from({ length: 2000 }, (_, index) => {
+      const ratio = 0.55 + (index % 12) * 0.08;
+      return { sold: ratio < 1.25, ratio, daysOut: 5 + (index % 8) };
+    });
+    const low = quote({ listings, daysOut: 8, compDaysOut: 8, factors: learnQuote({ rows: [], today: "2026-12-01", outcomes: cheap }) });
+    const high = quote({ listings, daysOut: 8, compDaysOut: 8, factors: learnQuote({ rows: [], today: "2026-12-01", outcomes: rich }) });
+    expect(low.seller).toBeLessThan(plain.seller);
+    expect(high.seller).toBeGreaterThan(plain.seller);
+    expect(low.curve.logRatio).toBeLessThan(0);
+    expect(high.curve.logRatio).toBeLessThan(0);
+    expect(low.learned).toMatch(/sold/);
+    expect(high.learned).toMatch(/sold/);
+  });
+
+  it("prices a typed number against the row P middle", () => {
+    const atFair = askOdds({ ask: 100, fair: 100, daysOut: 10 });
+    const rich = askOdds({ ask: 150, fair: 100, daysOut: 10 });
+    expect(atFair).not.toBeNull();
+    expect(rich).not.toBeNull();
+    if (!atFair || !rich) return;
+    expect(atFair.chance).toBeGreaterThan(rich.chance);
+    expect(atFair.expected).toBeGreaterThan(0);
+    expect(oddsSentence(100, atFair.chance, atFair.expected)).toMatch(/At \$100/);
+    expect(oddsSentence(100, atFair.chance, atFair.expected)).toMatch(/for the pair/);
+    expect(askOdds({ ask: 0, fair: 100, daysOut: 10 })).toBeNull();
   });
 });
 

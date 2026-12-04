@@ -41,12 +41,16 @@ const LOG_CLAMP = 0.8;
  * listings end within a few weeks of tip. calibrateSaleCurve fits the level and
  * the days term from how comparable pairs ended on games already played.
  *
- * The price slope is set, not fitted. Comparable pairs mix better and worse seats
- * (rows J-T in four sections), so pricier listings are often just better seats and
- * the archive's slope is blurred toward zero (about -1 near tip, flat further out).
- * A slope that flat makes the highest ask always look best. At -3 (the old hand
- * prior was -2.8) the most-expected-cash ask sits near the middle, about 5% over
- * it, with roughly a 65-70% sale chance two weeks or more out.
+ * The price slope starts at -3 and stays there until a fit is asked to move it.
+ * Comparable pairs mix better and worse seats (rows J-T in four sections), so a
+ * slope fit on raw prices is blurred toward zero (about -1 near tip, flat further
+ * out). A slope that flat makes the highest ask always look best. At -3 (the old
+ * hand prior was -2.8) the most-expected-cash ask sits near the middle, about 5%
+ * over it, with roughly a 65-70% sale chance two weeks or more out.
+ *
+ * calibrateSaleCurve moves the slope only when asked (`slope: true`). The quote
+ * asks only after it has restated pairs as row P. The slope is held near -3 and
+ * cannot go positive, so a thin or confounded fit cannot make a higher ask look safer.
  *
  * The level and days term start at what the 2026-10-28 fit on played games gave
  * (about -1.57 and 0.89 on ~8,500 pair outcomes), so a refit that cannot run
@@ -366,6 +370,7 @@ export function modelExplainer(): string {
     "Under the ask, the page shows how far that price is from the cheapest pair in 107, and how many pairs that count is.",
     "Close to tip, a saved instant offer that beats the ask is called out.",
     "The season goal is still $6,000 after fees plus 15%. Sit games stay out of that plan.",
+    "When enough similar pairs have sold, the ask moves toward the price that brought in the most cash, and your own sales nudge it up or down.",
     "Nothing is listed automatically.",
   ].join(" ");
 }
@@ -617,6 +622,10 @@ const SAFER_KEEP = 0.82;
 const PATIENT_KEEP = 0.88;
 /** Pseudo-rows holding the fitted level and days term near the priors (a light ridge). */
 const PRIOR_STRENGTH = 40;
+/** Stronger hold on the price slope, so seat mix cannot flip it. */
+const SLOPE_PRIOR_STRENGTH = 160;
+const SLOPE_MIN = -6;
+const SLOPE_MAX = -0.5;
 const CALIBRATE_MIN_ROWS = 400;
 const CALIBRATE_MIN_CLASS = 40;
 
@@ -814,7 +823,11 @@ function findLikelySales(snaps: readonly CompSnap[]): ProbableSale[] {
  * quantity) are no longer listed at the end check. Seats still up at any price
  * did not sell at the price they had, so a price cut counts as unsold.
  */
-export function saleOutcomeRows(snaps: readonly CompSnap[], today: string): SaleOutcomeRow[] {
+export function saleOutcomeRows(
+  snaps: readonly CompSnap[],
+  today: string,
+  priceOf?: (snap: CompSnap) => number,
+): SaleOutcomeRow[] {
   const byGameDay = new Map<string, Map<string, CompSnap[]>>();
   const firstPull = new Map<string, string>();
   for (const snap of snaps) {
@@ -839,9 +852,14 @@ export function saleOutcomeRows(snaps: readonly CompSnap[], today: string): Sale
     const ordered = [...days.keys()].sort();
     const stillUp = new Set((days.get(ordered[ordered.length - 1] ?? "") ?? []).map(seatsKey));
     for (const day of ordered.slice(0, -1)) {
-      for (const snap of days.get(day) ?? []) {
-        if (snap.median == null || !(snap.median > 0)) continue;
-        rows.push({ sold: !stillUp.has(seatsKey(snap)), ratio: snap.price / snap.median, daysOut: snap.daysOut });
+      const listed = days.get(day) ?? [];
+      const adjusted = priceOf ? listed.map((snap) => priceOf(snap)).filter((price) => price > 0).sort((a, b) => a - b) : null;
+      const adjustedMid = adjusted ? middleOf(adjusted) : 0;
+      for (const snap of listed) {
+        const price = priceOf ? priceOf(snap) : snap.price;
+        const median = priceOf ? adjustedMid : snap.median;
+        if (median == null || !(median > 0) || !(price > 0)) continue;
+        rows.push({ sold: !stillUp.has(seatsKey(snap)), ratio: price / median, daysOut: snap.daysOut });
       }
     }
   }
@@ -851,15 +869,20 @@ export function saleOutcomeRows(snaps: readonly CompSnap[], today: string): Sale
 /**
  * Fit the level and days term to the played-game rows (Newton steps on the
  * logistic log-likelihood with a light ridge toward the priors). The price slope
- * stays at the prior (see SALE_PRIORS). Too few rows, or too few of either
- * outcome, keeps the priors.
+ * stays at the prior unless `slope` is set (see SALE_PRIORS). Too few rows, or
+ * too few of either outcome, keeps the priors.
  */
-export function calibrateSaleCurve(rows: readonly SaleOutcomeRow[], priors: SaleCurve = SALE_PRIORS): SaleCurve {
-  const usable = rows.filter((row) => Number.isFinite(row.ratio) && row.ratio > 0 && Number.isFinite(row.daysOut));
+export function calibrateSaleCurve(
+  rows: readonly SaleOutcomeRow[],
+  priors: SaleCurve = SALE_PRIORS,
+  options?: { slope?: boolean },
+): SaleCurve {
+  const usable = usableSaleRows(rows);
   const sold = usable.reduce((sum, row) => sum + (row.sold ? 1 : 0), 0);
   if (usable.length < CALIBRATE_MIN_ROWS || sold < CALIBRATE_MIN_CLASS || usable.length - sold < CALIBRATE_MIN_CLASS) {
     return { ...priors };
   }
+  if (options?.slope) return fitSaleSlope(usable, priors);
   // The set price slope enters as a fixed offset; only the level and days term move.
   const offset = usable.map((row) => priors.logRatio * saleFeatures(row.ratio, row.daysOut)[1]);
   const days = usable.map((row) => saleFeatures(row.ratio, row.daysOut)[2]);
@@ -893,6 +916,81 @@ export function calibrateSaleCurve(rows: readonly SaleOutcomeRow[], priors: Sale
   }
   if (!Number.isFinite(level) || !Number.isFinite(slope)) return { ...priors };
   return { intercept: level, logRatio: priors.logRatio, logDays: slope };
+}
+
+/** True when played-game rows are thick enough for the sale curve to leave the priors. */
+export function saleCurveLearned(rows: readonly SaleOutcomeRow[]): boolean {
+  const usable = usableSaleRows(rows);
+  const sold = usable.reduce((sum, row) => sum + (row.sold ? 1 : 0), 0);
+  return usable.length >= CALIBRATE_MIN_ROWS && sold >= CALIBRATE_MIN_CLASS && usable.length - sold >= CALIBRATE_MIN_CLASS;
+}
+
+/** A stored curve. Rejects a non-negative price slope, which would reward a higher ask. */
+export function saleCurveOf(value: unknown): SaleCurve | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Partial<SaleCurve>;
+  if (typeof row.intercept !== "number" || typeof row.logRatio !== "number" || typeof row.logDays !== "number") return null;
+  if (![row.intercept, row.logRatio, row.logDays].every((term) => Number.isFinite(term))) return null;
+  if (!(row.logRatio < 0)) return null;
+  return { intercept: row.intercept, logRatio: row.logRatio, logDays: row.logDays };
+}
+
+function middleOf(sorted: readonly number[]): number {
+  if (sorted.length === 0) return 0;
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+function usableSaleRows(rows: readonly SaleOutcomeRow[]): SaleOutcomeRow[] {
+  return rows.filter((row) => Number.isFinite(row.ratio) && row.ratio > 0 && Number.isFinite(row.daysOut));
+}
+
+/**
+ * Level, price slope and days term together. The slope is ridged hard toward -3
+ * and clamped so it stays negative: a higher ask is never a surer sale.
+ */
+function fitSaleSlope(usable: readonly SaleOutcomeRow[], priors: SaleCurve): SaleCurve {
+  const ratio = usable.map((row) => saleFeatures(row.ratio, row.daysOut)[1]);
+  const days = usable.map((row) => saleFeatures(row.ratio, row.daysOut)[2]);
+  let level = priors.intercept;
+  let price = priors.logRatio;
+  let daysSlope = priors.logDays;
+  const strength = [PRIOR_STRENGTH, SLOPE_PRIOR_STRENGTH, PRIOR_STRENGTH];
+  const prior = [priors.intercept, priors.logRatio, priors.logDays];
+  for (let iter = 0; iter < 25; iter += 1) {
+    const gradient = strength.map((hold, index) => hold * ((prior[index] ?? 0) - [level, price, daysSlope][index]!));
+    const hessian = strength.map((hold, index) => {
+      const row = [0, 0, 0];
+      row[index] = hold;
+      return row;
+    });
+    for (let index = 0; index < usable.length; index += 1) {
+      const features = [1, ratio[index] ?? 0, days[index] ?? 0];
+      const eta = Math.min(30, Math.max(-30, level + price * features[1]! + daysSlope * features[2]!));
+      const p = 1 / (1 + Math.exp(-eta));
+      const resid = (usable[index]?.sold ? 1 : 0) - p;
+      const weight = p * (1 - p);
+      for (let left = 0; left < 3; left += 1) {
+        gradient[left] = (gradient[left] ?? 0) + resid * features[left]!;
+        for (let right = 0; right < 3; right += 1) {
+          hessian[left]![right] = (hessian[left]![right] ?? 0) + weight * features[left]! * features[right]!;
+        }
+      }
+    }
+    const step = solveLinear(hessian, gradient);
+    if (!step) return { ...priors };
+    level += step[0] ?? 0;
+    price += step[1] ?? 0;
+    daysSlope += step[2] ?? 0;
+    if (step.every((value) => Math.abs(value) < 1e-9)) break;
+  }
+  if (![level, price, daysSlope].every((value) => Number.isFinite(value))) return { ...priors };
+  return {
+    intercept: level,
+    logRatio: Math.min(SLOPE_MAX, Math.max(SLOPE_MIN, price)),
+    logDays: daysSlope,
+  };
 }
 
 /** Typical percent miss when each game’s latest check is left out of the fit. */
