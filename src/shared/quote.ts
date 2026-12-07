@@ -24,8 +24,16 @@
  *                standard sags (0.78), soft and preseason sag harder (0.66)
  *
  * The archive fit (fitQuoteFactors) replaces a prior only when that slice has
- * enough checks, and it shrinks toward the prior. Supply rules are not fit:
- * the saved middle mixes sections, so it cannot say whether 107 was crowded.
+ * enough checks, and it shrinks toward the prior. The supply rules below are
+ * the starting ask. learnQuote then moves three things, and only with evidence:
+ *
+ *   rows        each comp is restated as what row P would list, from same-day
+ *               section 107 boards that include row P. Thin rows stay at 1.
+ *   sales       once hundreds of pairs have sold or stayed listed, the sale
+ *               curve's price slope can move (it stays negative), and the ask
+ *               leans toward the price on that board with the most expected cash.
+ *   own sales   what these seats actually cleared, against the ask that day,
+ *               nudges the number at most 6%, and only after several sales.
  *
  *   8+ pairs in 107     30th percentile (cheaper rows)
  *   4–7                 40th percentile
@@ -46,17 +54,25 @@ import {
   pairFromTypeIn,
   roundMoney,
 } from "./book";
+import { formatChance } from "./format";
 import {
+  calibrateSaleCurve,
   isNationalTv,
   isWeekendGame,
   opponentTier,
+  SALE_PRIORS,
+  saleCurveLearned,
+  saleOutcomeRows,
   saleProbability,
+  type CompSnap,
   type MarketRow,
   type OpponentTier,
+  type SaleCurve,
+  type SaleOutcomeRow,
 } from "./price-model";
 import { BUYER_ALL_IN_MULTIPLE } from "./pricing";
 
-export const QUOTE_VERSION = "2";
+export const QUOTE_VERSION = "3";
 export const BASE_SELLER = 72;
 
 export const TIER_PRIOR = { marquee: 1.32, standard: 1, soft: 0.84 } as const;
@@ -93,6 +109,32 @@ export type QuoteFactors = {
   tip: Record<TipBucket, number>;
   nationalTv: number;
   decay: Record<DecayKind, number[]>;
+  /** Listing multiple versus row P. 1 means that row lists the same as P. */
+  rowPremium: Record<string, number>;
+  /** Same-day row pairs that taught `rowPremium`. */
+  rowSamples: number;
+  /** Multiply the board ask by this. 1 means his own sales have not moved it. */
+  clearing: number;
+  /** Own sales that counted toward `clearing`. */
+  clearingSales: number;
+  /** Chance a pair sells. The priors until played games are thick enough. */
+  sale: SaleCurve;
+  /**
+   * 0 keeps the percentile rule. 1 follows the price with the most expected cash.
+   * Rises only after the sale curve has enough played games.
+   */
+  saleWeight: number;
+  /** Plain sentence when any of the three has moved. Null until then. */
+  learned: string | null;
+};
+
+/** One of his own sales. `soldPrice` is the per-seat price that cleared. */
+export type OwnSale = {
+  ask: number;
+  soldPrice: number | null;
+  sold: boolean;
+  /** YYYY-MM-DD. Sales after the quote's day are left out. */
+  soldOn?: string | null;
 };
 
 export type QuoteListing = {
@@ -144,6 +186,10 @@ export type MarketQuote = {
   pool: "107" | "neighbors" | "summary" | "prior";
   sentence: string;
   usedComps: boolean;
+  /** Middle the sale chance is measured against, in row-P dollars. */
+  fair: number;
+  curve: SaleCurve;
+  learned: string | null;
 };
 
 type LevelContext = {
@@ -235,10 +281,17 @@ export function quoteGame(input: QuoteInput): MarketQuote {
   const compDaysOut = input.compDaysOut ?? daysOut;
   const context = levelContext(input, daysOut);
   const prior = levelAsk(factors, context);
-  const section = pricesIn(input.listings, "107");
-  const neighbors = pricesIn(input.listings, "neighbors");
-  const cheapest = section.length > 0 ? (section[0] ?? null) : null;
-  const anchored = anchor(section, neighbors, prior, input.summaryMedian, input.summaryCount);
+  const rawSection = pricesIn(input.listings, "107");
+  const cheapest = rawSection.length > 0 ? (rawSection[0] ?? null) : null;
+  const adjust = rowPremiumsActive(factors.rowPremium);
+  const section = adjust ? pricesIn(input.listings, "107", factors.rowPremium) : rawSection;
+  const neighbors = pricesIn(input.listings, "neighbors", adjust ? factors.rowPremium : undefined);
+  let anchored = anchor(section, neighbors, prior, input.summaryMedian, input.summaryCount);
+  if ((factors.saleWeight ?? 0) > 0 && anchored.pool === "107" && section.length >= 2) {
+    anchored = leanTowardSales({ ...anchored, pool: "107" }, section, factors, daysOut);
+  }
+  const clearing = factors.clearing ?? 1;
+  if (clearing !== 1) anchored = scaleQuote(anchored, clearing);
   const kind = decayKind(context.tier, context.preseason === true);
   const shade =
     anchored.pool === "prior"
@@ -250,11 +303,14 @@ export function quoteGame(input: QuoteInput): MarketQuote {
   const toTip = decayAt(factors.decay[kind], 0) / Math.max(0.5, decayAt(factors.decay[kind], daysOut));
   const tip = Math.max(1, Math.round(seller * toTip));
   const mid = (anchored.mid > 0 ? anchored.mid : seller) * shade;
+  const fair = mid > 0 ? mid : seller;
+  const curve = factors.sale ?? { ...SALE_PRIORS };
   const saleChance = round3(
     saleProbability({
       ask: seller,
-      predictedMedian: mid > 0 ? mid : seller,
+      predictedMedian: fair,
       daysOut,
+      curve,
     }),
   );
   const expected = roundMoney(saleChance * pairFromTypeIn(seller));
@@ -276,6 +332,9 @@ export function quoteGame(input: QuoteInput): MarketQuote {
     deltaOn,
     pool: anchored.pool,
     usedComps: anchored.pool !== "prior",
+    fair,
+    curve,
+    learned: factors.learned ?? null,
     sentence: quoteSentence({
       seller,
       allIn: buyerAllIn(seller),
@@ -308,7 +367,86 @@ export function priorFactors(rows = 0, games = 0, observedGames = 0): QuoteFacto
       mid: [...DECAY_PRIOR.mid],
       sag: [...DECAY_PRIOR.sag],
     },
+    rowPremium: Object.fromEntries(COMP_ROWS.map((row) => [row, 1])),
+    rowSamples: 0,
+    clearing: 1,
+    clearingSales: 0,
+    sale: { ...SALE_PRIORS },
+    saleWeight: 0,
+    learned: null,
   };
+}
+
+const CLEARING_MIN = 4;
+const CLEARING_NEED = 16;
+const CLEARING_CAP = 0.06;
+const ROW_MIN = 6;
+const ROW_NEED = 12;
+
+/**
+ * Priors, then whatever the archive can support: row P equivalents, a sale
+ * curve fit on played games, and a small nudge from his own clearing prices.
+ * A thin archive returns the same ask as the priors.
+ */
+export function learnQuote(input: {
+  rows: readonly MarketRow[];
+  today?: string;
+  boards?: readonly (readonly QuoteListing[])[];
+  /** Played-game comps. When row premiums have moved, ratios are restated as row P before the sale curve is fit. */
+  snaps?: readonly CompSnap[];
+  outcomes?: readonly SaleOutcomeRow[];
+  ownSales?: readonly OwnSale[];
+}): QuoteFactors {
+  const today = input.today ?? "9999-12-31";
+  const factors = fitQuoteFactors(input.rows, today);
+  const ladder = fitRowPremiums(input.boards ?? []);
+  factors.rowPremium = ladder.rows;
+  factors.rowSamples = ladder.samples;
+  const rowAdjusted = input.snaps != null && rowPremiumsActive(factors.rowPremium);
+  const outcomes = rowAdjusted
+    ? saleOutcomeRows(input.snaps ?? [], today, (snap) => snap.price / Math.max(0.7, factors.rowPremium[snap.row] ?? 1))
+    : (input.outcomes ?? []);
+  // The price slope is only fit once pairs are restated as row P. Mixed rows blur it toward zero.
+  factors.sale = calibrateSaleCurve(outcomes, SALE_PRIORS, { slope: rowAdjusted });
+  factors.saleWeight = saleWeightOf(outcomes);
+  const sales = (input.ownSales ?? []).filter((sale) => !sale.soldOn || sale.soldOn.slice(0, 10) <= today);
+  const clearing = fitClearing(sales);
+  factors.clearing = clearing.clearing;
+  factors.clearingSales = clearing.counted;
+  factors.learned = learnedNote(factors);
+  return factors;
+}
+
+/** Chance and expected pair cash at a typed price, against the row-P middle. */
+export function askOdds(args: {
+  ask: number;
+  fair: number;
+  daysOut: number;
+  curve?: SaleCurve;
+}): { chance: number; expected: number } | null {
+  if (!(args.ask > 0) || !(args.fair > 0) || !Number.isFinite(args.daysOut)) return null;
+  const chance = saleProbability({
+    ask: args.ask,
+    predictedMedian: args.fair,
+    daysOut: Math.max(0, args.daysOut),
+    curve: args.curve,
+  });
+  return { chance, expected: roundMoney(chance * pairFromTypeIn(args.ask)) };
+}
+
+function chanceClause(chance: number): string {
+  const label = formatChance(chance);
+  return label.startsWith("over") || label.startsWith("under") ? `the chance it sells is ${label}` : `about a ${label} chance it sells`;
+}
+
+/** One line for the price on the card. Expected cash is the chance times what the pair keeps. */
+export function oddsSentence(ask: number, chance: number, expected: number): string {
+  return `At ${dollars(ask)}, ${chanceClause(chance)}. Expected cash is about ${dollars(expected)} for the pair.`;
+}
+
+/** The same tradeoff for the suggested ask, when he has typed a different number. */
+export function suggestedOddsSentence(ask: number, chance: number, expected: number): string {
+  return `Suggested ${dollars(ask)}: ${chanceClause(chance)}. Expected cash is about ${dollars(expected)} for the pair.`;
 }
 
 /**
@@ -451,17 +589,155 @@ function decayKind(tier: OpponentTier, preseason: boolean): DecayKind {
   return "mid";
 }
 
-function pricesIn(listings: readonly QuoteListing[], which: "107" | "neighbors"): number[] {
+function pricesIn(
+  listings: readonly QuoteListing[],
+  which: "107" | "neighbors",
+  premiums?: Record<string, number>,
+): number[] {
   const prices: number[] = [];
   for (const listing of listings) {
     if (!isQuoteListing(listing)) continue;
     const section = extractSectionNumber(listing.section ?? undefined);
     const inSection = section === "107";
     if (which === "107" ? !inSection : !section || !NEIGHBORS.has(section)) continue;
-    prices.push(listing.price as number);
+    const row = normalizeRow(listing.row ?? undefined) ?? "";
+    const premium = premiums?.[row] ?? 1;
+    prices.push((listing.price as number) / (premium > 0 ? premium : 1));
   }
   prices.sort((a, b) => a - b);
   return prices;
+}
+
+function rowPremiumsActive(rows: Record<string, number> | undefined): boolean {
+  if (!rows) return false;
+  return Object.values(rows).some((value) => value !== 1);
+}
+
+function scaleQuote<T extends { price: number; low: number; high: number; mid: number }>(value: T, factor: number): T {
+  return {
+    ...value,
+    price: value.price * factor,
+    low: value.low * factor,
+    high: value.high * factor,
+    mid: value.mid * factor,
+  };
+}
+
+/** Blend the percentile ask toward the price on this board with the most expected cash. */
+function leanTowardSales(
+  anchored: { price: number; low: number; high: number; mid: number; pool: "107" },
+  sorted: readonly number[],
+  factors: QuoteFactors,
+  daysOut: number,
+): { price: number; low: number; high: number; mid: number; pool: "107" } {
+  const weight = Math.min(1, Math.max(0, factors.saleWeight ?? 0));
+  const curve = factors.sale ?? SALE_PRIORS;
+  const mid = anchored.mid > 0 ? anchored.mid : anchored.price;
+  const rule = anchored.price;
+  let best = rule;
+  let bestCash = -1;
+  const candidates = [rule];
+  for (const p of [0.2, 0.3, 0.4, 0.5, 0.6, 0.7]) {
+    const ask = percentile(sorted, p);
+    if (ask != null && ask > 0) candidates.push(ask);
+  }
+  for (const ask of candidates) {
+    const cash = saleProbability({ ask, predictedMedian: mid, daysOut, curve }) * ask;
+    if (cash > bestCash) {
+      bestCash = cash;
+      best = ask;
+    }
+  }
+  const mixed = rule * (1 - weight) + best * weight;
+  const scale = rule > 0 ? mixed / rule : 1;
+  return scaleQuote(anchored, scale);
+}
+
+function fitRowPremiums(boards: readonly (readonly QuoteListing[])[]): { rows: Record<string, number>; samples: number } {
+  const ratios = new Map<string, number[]>();
+  let samples = 0;
+  for (const board of boards) {
+    const byRow = new Map<string, number[]>();
+    for (const listing of board) {
+      if (!isQuoteListing(listing) || extractSectionNumber(listing.section ?? undefined) !== "107") continue;
+      const row = normalizeRow(listing.row ?? undefined);
+      if (!row) continue;
+      const list = byRow.get(row) ?? [];
+      list.push(listing.price as number);
+      byRow.set(row, list);
+    }
+    const base = median(byRow.get("P") ?? []);
+    if (!(base > 0)) continue;
+    for (const [row, prices] of byRow) {
+      if (row === "P") continue;
+      const mid = median(prices);
+      if (!(mid > 0)) continue;
+      const ratio = mid / base;
+      if (ratio < 0.4 || ratio > 2.5) continue;
+      const list = ratios.get(row) ?? [];
+      list.push(ratio);
+      ratios.set(row, list);
+      samples += 1;
+    }
+  }
+  const rows: Record<string, number> = {};
+  for (const row of COMP_ROWS) {
+    if (row === "P") {
+      rows[row] = 1;
+      continue;
+    }
+    const list = ratios.get(row) ?? [];
+    if (list.length < ROW_MIN) {
+      rows[row] = 1;
+      continue;
+    }
+    rows[row] = Math.min(1.4, Math.max(0.7, shrink(median(list), 1, list.length, ROW_NEED)));
+  }
+  return { rows, samples };
+}
+
+function fitClearing(sales: readonly OwnSale[]): { clearing: number; counted: number } {
+  const ratios: number[] = [];
+  for (const sale of sales) {
+    if (!sale.sold || !(sale.ask > 0) || !(sale.soldPrice != null && sale.soldPrice > 0)) continue;
+    const ratio = sale.soldPrice / sale.ask;
+    if (ratio < 0.45 || ratio > 1.8) continue;
+    ratios.push(ratio);
+  }
+  if (ratios.length < CLEARING_MIN) return { clearing: 1, counted: ratios.length };
+  const fitted = shrink(median(ratios), 1, ratios.length, CLEARING_NEED);
+  return {
+    clearing: Math.min(1 + CLEARING_CAP, Math.max(1 - CLEARING_CAP, fitted)),
+    counted: ratios.length,
+  };
+}
+
+function saleWeightOf(rows: readonly SaleOutcomeRow[]): number {
+  if (!saleCurveLearned(rows)) return 0;
+  const usable = rows.filter((row) => Number.isFinite(row.ratio) && row.ratio > 0 && Number.isFinite(row.daysOut)).length;
+  return Math.round(Math.max(0, Math.min(1, (usable - 400) / 1600)) * 100) / 100;
+}
+
+function learnedNote(factors: QuoteFactors): string | null {
+  const bits: string[] = [];
+  const front = factors.rowPremium.J ?? 1;
+  const back = factors.rowPremium.T ?? 1;
+  if (factors.rowSamples >= ROW_MIN && (front !== 1 || back !== 1)) {
+    if (front >= 1.03) bits.push(`Row J has been listing about ${Math.round((front - 1) * 100)}% above row P`);
+    if (back <= 0.97) bits.push(`row T about ${Math.round((1 - back) * 100)}% below row P`);
+  }
+  if (factors.clearingSales >= CLEARING_MIN && Math.abs(factors.clearing - 1) >= 0.005) {
+    const points = Math.round(Math.abs(factors.clearing - 1) * 100);
+    bits.push(
+      factors.clearing < 1
+        ? `your sales cleared about ${points}% under the ask, so this number sits lower`
+        : `your sales cleared about ${points}% over the ask, so this number sits higher`,
+    );
+  }
+  if (factors.saleWeight >= 0.05) bits.push("the ask leans toward the price similar pairs have actually sold at");
+  if (bits.length === 0) return null;
+  const text = bits.join(", ");
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
 }
 
 function anchor(

@@ -26,6 +26,12 @@ export type Game = {
   cheapest_107?: number | null;
   /** Current list, or the ask when nothing is listed, minus cheapest_107. */
   market_delta?: number | null;
+  /** Row-P middle the sale chance is measured against. */
+  model_fair?: number | null;
+  /** Sale curve for the price on the card. A higher ask is a lower chance. */
+  model_curve?: { intercept: number; logRatio: number; logDays: number } | null;
+  /** Plain sentence when sold pairs or his own sales have moved the ask. */
+  model_learned?: string | null;
   /** Ticketmaster event id. The page links to /event/<id>. */
   tm_event_id?: string | null;
   /** Pair cash is computed in the browser from the type-in he is using. */

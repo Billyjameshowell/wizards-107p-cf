@@ -1,8 +1,12 @@
 import { useState } from "react";
+import { keepFromTypeIn, pairFromTypeIn } from "@shared/book";
+import { oddsSentence, suggestedOddsSentence } from "@shared/quote";
 import type { SeatPriceView } from "@shared/pricing";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group";
 import { money } from "@/lib/money";
+
+type Odds = { chance: number; expected: number };
 
 function parseTypeIn(text: string): number | null {
   const cleaned = text.replace(/[$,\s]/g, "");
@@ -26,11 +30,14 @@ export function SeatPrice({
   view,
   onTypeIn,
   onClear,
+  previewOdds,
 }: {
   opponent: string;
   view: SeatPriceView;
   onTypeIn: (typeIn: number) => void;
   onClear: () => void;
+  /** Chance and pair cash at a typed price. Used while the field is being edited. */
+  previewOdds?: (ask: number) => Odds | null;
 }) {
   const source = view.typeIn == null ? "" : String(view.typeIn);
   const [text, setText] = useState(source);
@@ -41,6 +48,11 @@ export function SeatPrice({
     setText(source);
   }
   const suggestion = view.suggestion;
+  const typed = parseTypeIn(text);
+  const dirty = focused && typed != null && typed !== view.typeIn;
+  const preview = dirty && typed != null && previewOdds ? previewOdds(typed) : null;
+  const suggested =
+    !dirty && view.usingOwn && suggestion && previewOdds ? previewOdds(suggestion.typeIn) : null;
 
   function commit() {
     setFocused(false);
@@ -83,10 +95,14 @@ export function SeatPrice({
         </InputGroup>
       </label>
       <p className="text-sm text-muted-foreground">
-        {view.typeIn == null
+        {view.typeIn == null && !dirty
           ? emptyReason(view.emptyNote)
-          : `You keep ${money(view.keep)} a seat and ${money(view.pair)} for the pair after the 5% fee.`}
+          : `You keep ${money(dirty && typed != null ? keepFromTypeIn(typed) : view.keep)} a seat and ${money(dirty && typed != null ? pairFromTypeIn(typed) : view.pair)} for the pair after the 5% fee.`}
       </p>
+      {preview && typed != null ? <p className="text-sm text-muted-foreground">{oddsSentence(typed, preview.chance, preview.expected)}</p> : null}
+      {suggested && suggestion ? (
+        <p className="text-sm text-muted-foreground">{suggestedOddsSentence(suggestion.typeIn, suggested.chance, suggested.expected)}</p>
+      ) : null}
       {view.hasSaved ? (
         <Button type="button" variant="outline" size="sm" className="h-9" onClick={onClear}>
           {suggestion ? `Use the suggested $${suggestion.typeIn}` : "Clear my price"}

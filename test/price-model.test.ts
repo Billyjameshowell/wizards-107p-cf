@@ -421,6 +421,29 @@ describe("gates, early blend, and the list suggestion", () => {
     const curve = calibrateSaleCurve(rows);
     expect(curve.intercept).not.toBe(SALE_PRIORS.intercept);
     expect(curve.logRatio).toBe(SALE_PRIORS.logRatio);
+    const steep = calibrateSaleCurve(
+      Array.from({ length: 900 }, (_, index) => {
+        const ratio = 0.55 + (index % 10) * 0.1;
+        return { sold: ratio < 0.8 && index % 4 !== 0, ratio, daysOut: 4 + (index % 8) };
+      }),
+      SALE_PRIORS,
+      { slope: true },
+    );
+    expect(steep.logRatio).toBeLessThan(SALE_PRIORS.logRatio);
+    expect(steep.logRatio).toBeGreaterThanOrEqual(-6);
+    const flat = calibrateSaleCurve(
+      Array.from({ length: 900 }, (_, index) => {
+        const ratio = 0.6 + (index % 10) * 0.12;
+        return { sold: ratio > 1.1, ratio, daysOut: 8 };
+      }),
+      SALE_PRIORS,
+      { slope: true },
+    );
+    expect(flat.logRatio).toBeLessThan(0);
+    expect(flat.logRatio).toBeGreaterThanOrEqual(-6);
+    const stillFalls = saleProbability({ ask: 160, predictedMedian: 100, daysOut: 10, curve: flat });
+    const stillFair = saleProbability({ ask: 80, predictedMedian: 100, daysOut: 10, curve: flat });
+    expect(stillFair).toBeGreaterThan(stillFalls);
     const fair = saleProbability({ ask: 100, predictedMedian: 100, daysOut: 14, curve });
     const rich = saleProbability({ ask: 180, predictedMedian: 100, daysOut: 14, curve });
     const before = saleProbability({ ask: 100, predictedMedian: 100, daysOut: 14 });

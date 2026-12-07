@@ -8,6 +8,7 @@ import {
   type CompListing,
   type Game,
 } from "./book";
+import type { SaleCurve } from "./price-model";
 import { compHistoryNote, type CompConfidence } from "./price-history";
 
 /**
@@ -80,6 +81,12 @@ export type ModelAsk = {
   cheapest107?: number | null;
   /** List (or the ask, if nothing is listed) minus `cheapest107`. */
   delta?: number | null;
+  /** Row-P middle the sale chance is measured against. */
+  fair?: number | null;
+  /** Sale curve that produced `chance`. Absent until a fit has run. */
+  curve?: SaleCurve | null;
+  /** What moved the ask. The same sentence on every game from one fit. */
+  learned?: string | null;
 };
 
 export type Suggestion = {

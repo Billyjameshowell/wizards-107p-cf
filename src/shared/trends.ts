@@ -24,6 +24,7 @@ import {
   planSeason,
   SEASON_CUSHION_DEFAULT,
   sitSuggestion,
+  saleOutcomeRows,
   soldSuggestion,
   suggestionFromOffer,
   takeInstantSuggestion,
@@ -35,9 +36,10 @@ import {
   type MarketRow,
   type PriceProjection,
   type ProbableSale,
+  type SaleOutcomeRow,
   type SeasonOutlook,
 } from "./price-model";
-import { fitQuoteFactors, isQuoteListing, quoteGame, tipBucket, type MarketQuote } from "./quote";
+import { isQuoteListing, learnQuote, quoteGame, tipBucket, type MarketQuote, type OwnSale, type QuoteListing } from "./quote";
 import { daysUntil, type Demand, type ModelAsk } from "./pricing";
 
 /**
@@ -181,6 +183,8 @@ export type TrendsReport = {
   daysOutCurve: DaysOutBucket[];
   /** Plain-language note. No fit internals. */
   modelNote: string;
+  /** What the ask has learned from sold pairs and from his own sales. Null until something has moved. */
+  learningNote: string | null;
   early: boolean;
   /** Cash already in, expected cash still out, and the chance of clearing the goal. */
   outlook: SeasonOutlook;
@@ -504,6 +508,7 @@ export function buildTrendsReport(input: {
   breakEven?: number;
   cushion?: number;
   instantOffers?: readonly LoggedInstantOffer[];
+  ownSales?: readonly OwnSale[];
 }): TrendsReport {
   return assembleTrends(input);
 }
@@ -538,12 +543,40 @@ export function proxySales(pulls: readonly TrendPull[], listings: readonly Trend
   return detectLikelySales(compSnaps(pulls, listings));
 }
 
+/**
+ * Same-day section 107 boards and how those pairs ended, for the quote to learn from.
+ * Pulls after `today` are left out, so a past day is not priced with later sales.
+ */
+export function learningEvidence(
+  pulls: readonly TrendPull[],
+  listings: readonly TrendListing[],
+  today: string,
+): { boards: QuoteListing[][]; outcomes: SaleOutcomeRow[]; snaps: readonly CompSnap[] } {
+  const snaps = compSnaps(pulls, listings);
+  const groups = new Map<string, QuoteListing[]>();
+  for (const snap of snaps) {
+    if (snap.section !== "107" || snap.daysOut < 0 || snap.etDate > today) continue;
+    const key = `${snap.gameDate}|${snap.etDate}|${snap.pulledAt}`;
+    const list = groups.get(key) ?? [];
+    list.push({
+      section: snap.section,
+      row: snap.row,
+      quantity: snap.quantity,
+      price: snap.price,
+      active: true,
+    });
+    groups.set(key, list);
+  }
+  return { boards: [...groups.values()], outcomes: saleOutcomeRows(snaps, today), snaps };
+}
+
 type MarketInput = {
   today: string;
   games: readonly TrendsGameSeed[];
   pulls: readonly TrendPull[];
   listings: readonly TrendListing[];
   instantOffers?: readonly LoggedInstantOffer[];
+  ownSales?: readonly OwnSale[];
 };
 
 /** Per-game series and the cleaned market rows. The refit needs only this part. */
@@ -707,6 +740,9 @@ export function modelAsksOf(report: Pick<TrendsReport, "games">): Record<string,
       neighborCount: market?.neighborCount ?? null,
       cheapest107: market?.cheapest107 ?? null,
       delta: market?.delta ?? null,
+      fair: market?.fair ?? null,
+      curve: market?.curve ?? null,
+      learned: market?.learned ?? null,
     };
   }
   return out;
@@ -765,7 +801,15 @@ function assembleTrends(
   },
 ): TrendsReport {
   const { seeds, games, market } = marketGames(input);
-  const factors = fitQuoteFactors(market, input.today);
+  const evidence = learningEvidence(input.pulls, input.listings, input.today);
+  const factors = learnQuote({
+    rows: market,
+    today: input.today,
+    boards: evidence.boards,
+    outcomes: evidence.outcomes,
+    snaps: evidence.snaps,
+    ownSales: input.ownSales,
+  });
   const boards = latestBoards(input.pulls, input.listings, input.today);
   for (const game of games) {
     const seed = seeds.get(game.date);
@@ -885,6 +929,7 @@ function assembleTrends(
       games,
       daysOutCurve: daysOutCurve(games),
       modelNote: modelExplainer(),
+      learningNote: factors.learned,
       early: factors.source === "prior",
       outlook,
   };
