@@ -13,10 +13,11 @@ import { cn } from "@/lib/utils";
  * text-sm secondary. Spacing steps are 2, 3, 4 and 6.
  */
 
-type Page = "book" | "trends" | "grid";
+type Page = "book" | "status" | "trends" | "grid";
 
 const NAV: { id: Page; label: string; href: string }[] = [
   { id: "book", label: "Book", href: "/" },
+  { id: "status", label: "Status", href: "/status" },
   { id: "trends", label: "Trends", href: "/trends" },
   { id: "grid", label: "Grid", href: "/grid" },
 ];
@@ -38,11 +39,11 @@ export function PageShell({
 }) {
   return (
     <div id="main" className={cn("mx-auto px-4 pb-16", wide ? "max-w-[1400px]" : "max-w-5xl")}>
-      <nav aria-label="Site" className="flex h-14 items-center justify-between gap-3">
+      <nav aria-label="Site" className="flex min-h-14 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
         <a href="/" className="text-base font-semibold text-navy">
           Wizards 107P
         </a>
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center justify-end gap-1">
           {NAV.map((item) =>
             item.id === current && window.location.pathname === item.href ? (
               <span key={item.id} aria-current="page" className="rounded-full bg-navy px-3 py-1.5 text-sm font-medium text-white">

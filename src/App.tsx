@@ -2,13 +2,15 @@ import { useEffect, useState } from "react";
 import type { Book } from "@shared/book";
 import { GridPage } from "./components/GridPage.tsx";
 import { Loading, Message } from "./components/kit.tsx";
+import { StatusPage } from "./components/StatusPage.tsx";
 import { TicketBook } from "./components/TicketBook.tsx";
 import { TrendsPage } from "./components/TrendsPage.tsx";
 
-function pageKind(): "grid" | "trends" | "book" | "missing" {
+function pageKind(): "grid" | "trends" | "status" | "book" | "missing" {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   if (path === "/grid" || path.startsWith("/grid/")) return "grid";
   if (path === "/trends" || path.startsWith("/trends/")) return "trends";
+  if (path === "/status" || path.startsWith("/status/")) return "status";
   return path === "/" ? "book" : "missing";
 }
 
@@ -16,6 +18,7 @@ export default function App() {
   const kind = pageKind();
   if (kind === "grid") return <GridPage />;
   if (kind === "trends") return <TrendsPage />;
+  if (kind === "status") return <StatusPage />;
   if (kind === "missing") return <Message title="This page isn't part of Wizards 107P" link={{ href: "/", label: "Go to the book" }} />;
   return <BookApp />;
 }
